@@ -114,7 +114,7 @@ async def setup_printer_companion(
     # Create the FCM client
     fcm_client  = MobilerakerFcmClient(
         # 'http://127.0.0.1:8080',
-        'https://mobileraker.eliteschw31n.de',
+        'https://push.mobileraker.com',
         loop)
     
     # Create the default snapshot client (will be used as fallback)
