@@ -5,6 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Union
 import time
+import uuid
 
 
 import requests
@@ -78,6 +79,8 @@ class MobilerakerCompanion:
         self._pre_notification_gcode: Optional[str] = pre_notification_gcode
         self._post_notification_gcode: Optional[str] = post_notification_gcode
         self._unregistered_cleanup_task: Optional[asyncio.Task] = None
+        # Random id of this printer's companion, kept in moonraker's DB (fcm.client.companionId). Loaded on connect.
+        self._companion_id: Optional[str] = None
 
         self._logger.info('MobilerakerCompanion client created for %s, it will ignore the following sensors: %s',
                           printer_name, exclude_sensors)
@@ -223,7 +226,12 @@ class MobilerakerCompanion:
         self._logger.info('---- Completed Evaluations Task! ----')
 
     async def _update_meta_data(self) -> None:
-        client_info = CompanionMetaDataDto(version=get_software_version())
+        if self._companion_id is None:
+            self._companion_id = await self._load_or_create_companion_id()
+            if self._companion_id is None:
+                # Writing fcm.client now would drop a companion id we just failed to read
+                return
+        client_info = CompanionMetaDataDto(version=get_software_version(), companion_id=self._companion_id)
         try:
             _, k_err = await self._jrpc.send_and_receive_method("server.database.post_item",
                                                                 {"namespace": "mobileraker", "key": "fcm.client", "value": client_info.toJSON()})
@@ -236,6 +244,31 @@ class MobilerakerCompanion:
         except (ConnectionError, asyncio.TimeoutError) as err:
             self._logger.warning(
                 "Could not write companion meta into moonraker database, %s: %s", type(err), err)
+
+    async def _load_or_create_companion_id(self) -> Optional[str]:
+        """
+        Returns the companion id stored in fcm.client, or a new random one if there is none yet. The id is a random
+        UUID that only tells the backend which printer a push request comes from, so it can count distinct printers.
+        It lives in moonraker's DB, so it survives restarts and reinstalls of the companion. Returns None if moonraker
+        could not be reached.
+        """
+        try:
+            response, k_err = await self._jrpc.send_and_receive_method("server.database.get_item",
+                                                                       {"namespace": "mobileraker", "key": "fcm.client"})
+        except (ConnectionError, asyncio.TimeoutError) as err:
+            self._logger.warning(
+                "Could not read companion meta from moonraker database, %s: %s", type(err), err)
+            return None
+
+        # An error here means fcm.client does not exist yet (first start)
+        stored = response["result"]["value"] if not k_err and response else None
+        companion_id = stored.get("companionId") if isinstance(stored, dict) else None
+        if is_valid_uuid(companion_id):
+            return str(companion_id)
+
+        companion_id = str(uuid.uuid4())
+        self._logger.info("Generated new companion id %s", companion_id)
+        return companion_id
 
     def _fulfills_evaluation_threshold(self, snapshot: PrinterSnapshot) -> bool:
         if self._last_snapshot is None:
@@ -365,7 +398,7 @@ class MobilerakerCompanion:
         response: Optional[requests.Response] = None
         try:
             if dtos:
-                request = FcmRequestDto(dtos)
+                request = FcmRequestDto(dtos, companion_id=self._companion_id)
                 response = self._fcm_client.push(request)
         except requests.exceptions.RequestException as err:
             self._logger.error(
