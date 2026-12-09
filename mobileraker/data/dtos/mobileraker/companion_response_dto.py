@@ -1,48 +1,40 @@
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 
-# public class FirebaseMessageResponseDto {
-#     ErrorCode errorCode;
-#     MessagingErrorCode messagingErrorCode;
-#     boolean successful;
+class CompanionResponseDto:
+    """
+    Response of the mobileraker backend to a /companion/v2/update request.
 
-class NotificationContentDto:
+    Only the fields the companion acts on are parsed. `unregistered_tokens` lists FCM tokens Firebase reported as
+    permanently undeliverable (UNREGISTERED or SENDER_ID_MISMATCH); older backends do not send it.
+    """
+
     def __init__(self,
-                 id: int,
-                 channel:str,
-                 title: str,
-                 body: str,
+                 success_count: Optional[int] = None,
+                 failure_count: Optional[int] = None,
+                 unregistered_tokens: Optional[List[str]] = None,
                  ):
-        self.id: int = id
-        self.channel: str = channel
-        self.title: str = title
-        self.body: str = body
+        self.success_count: Optional[int] = success_count
+        self.failure_count: Optional[int] = failure_count
+        self.unregistered_tokens: List[str] = unregistered_tokens or []
 
-    def toJSON(self) -> Dict[str, Any]:
-        return {
-            "id": self.id,
-            "channel": self.channel,
-            "title": self.title,
-            "body": self.body,
-        }
+    @staticmethod
+    def fromJSON(json: Any) -> 'CompanionResponseDto':
+        """Parses the backend's JSON body. Anything unexpected yields an empty response instead of raising."""
+        if not isinstance(json, dict):
+            return CompanionResponseDto()
 
+        raw_tokens = json.get('unregisteredTokens')
+        tokens = [t for t in raw_tokens if isinstance(t, str) and t] if isinstance(raw_tokens, list) else []
 
-    # private List<FirebaseMessageResponseDto> responses = new ArrayList<>();
+        success_count = json.get('successCount')
+        failure_count = json.get('failureCount')
+        return CompanionResponseDto(
+            success_count=success_count if isinstance(success_count, int) else None,
+            failure_count=failure_count if isinstance(failure_count, int) else None,
+            unregistered_tokens=tokens,
+        )
 
-    # private Integer successCount;
-    # private Integer failureCount;
-class FcmRequestDto:
-    def __init__(self,
-                 device_requests: List[DeviceRequestDto],
-                 ):
-        self.device_requests: List[DeviceRequestDto] = device_requests
-
-    def toJSON(self) ->  Dict[str, Any]:
-        dtos = []
-        for n in self.device_requests:
-            dtos.append(n.toJSON())
-
-        return {
-            "version": 1,
-            "deviceRequests": dtos,
-        }
+    def __str__(self):
+        return '%s(success_count=%s, failure_count=%s, unregistered_tokens=%i)' % (
+            type(self).__name__, self.success_count, self.failure_count, len(self.unregistered_tokens))

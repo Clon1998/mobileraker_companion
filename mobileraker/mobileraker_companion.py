@@ -2,8 +2,8 @@ from asyncio import AbstractEventLoop
 import asyncio
 import base64
 import logging
-from datetime import datetime
-from typing import Dict, List, Optional, Union
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Union
 import time
 
 
@@ -12,6 +12,7 @@ from mobileraker.client.mobileraker_fcm_client import MobilerakerFcmClient
 from mobileraker.client.moonraker_client import MoonrakerClient
 from mobileraker.client.webcam_snapshot_client import WebcamSnapshotClient
 from mobileraker.data.dtos.mobileraker.companion_meta_dto import CompanionMetaDataDto
+from mobileraker.data.dtos.mobileraker.companion_response_dto import CompanionResponseDto
 from mobileraker.data.dtos.mobileraker.companion_request_dto import ContentDto, DeviceRequestDto, FcmRequestDto, LiveActivityContentDto, NotificationContentDto, ProgressNotificationContentDto
 from mobileraker.data.dtos.mobileraker.notification_config_dto import DeviceNotificationEntry
 from mobileraker.data.dtos.moonraker.printer_snapshot import PrinterSnapshot
@@ -23,6 +24,13 @@ from mobileraker.util.configs import CompanionLocalConfig, CompanionRemoteConfig
 from mobileraker.util.functions import compare_version, generate_notifcation_id_from_uuid, get_software_version, is_valid_uuid, normalized_progress_interval_reached
 from mobileraker.util.i18n import translate_implicit, translate_replace_placeholders
 from mobileraker.util.notification_placeholders import replace_placeholders
+
+
+# Device entries whose FCM token the backend reported as unregistered get this marker (UTC ISO timestamp) and an empty
+# fcmToken. If the app does not sync a new token within the retention period, the whole fcm.<uuid> entry is deleted.
+UNREGISTERED_MARKER_FIELD = 'fcmTokenUnregisteredAt'
+UNREGISTERED_ENTRY_RETENTION = timedelta(days=30)
+UNREGISTERED_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 class MobilerakerCompanion:
@@ -69,17 +77,25 @@ class MobilerakerCompanion:
         self._notification_evaluator = NotificationEvaluator(companion_config, self.remote_config)
         self._pre_notification_gcode: Optional[str] = pre_notification_gcode
         self._post_notification_gcode: Optional[str] = post_notification_gcode
+        self._unregistered_cleanup_task: Optional[asyncio.Task] = None
 
         self._logger.info('MobilerakerCompanion client created for %s, it will ignore the following sensors: %s',
                           printer_name, exclude_sensors)
 
-        self._jrpc.register_connection_listener(
-            lambda d: self.loop.create_task(self._update_meta_data()) if d else None)
+        self._jrpc.register_connection_listener(self._on_connection_changed)
         self._data_sync_service.register_snapshot_listener(
             self._create_eval_task)
 
     async def start(self) -> None:
         await self._jrpc.connect()
+
+    def _on_connection_changed(self, connected: bool) -> None:
+        if not connected:
+            return
+        self.loop.create_task(self._update_meta_data())
+        # Started once on the first connection; it then runs daily, independent of printer activity
+        if self._unregistered_cleanup_task is None:
+            self._unregistered_cleanup_task = self.loop.create_task(self._run_unregistered_device_cleanup())
 
     def _create_eval_task(self, snapshot: PrinterSnapshot) -> None:
         self._pending_snapshot = snapshot
@@ -314,8 +330,14 @@ class MobilerakerCompanion:
                 if ('fcmToken' not in device_json):
                     await self._remove_old_fcm_cfg(entry_id)
                     continue
-                cfg = DeviceNotificationEntry.fromJSON(
-                    entry_id, device_json)
+                try:
+                    cfg = DeviceNotificationEntry.fromJSON(
+                        entry_id, device_json)
+                except (KeyError, TypeError, ValueError, AttributeError) as err:
+                    # An incomplete entry (e.g. only fcmToken synced so far) must not break the other devices
+                    self._logger.warning(
+                        'Skipping incomplete device entry %s, %s: %s', entry_id, type(err).__name__, err)
+                    continue
                 cfgs.append(cfg)
 
             self._logger.info('Fetched %i app Cfgs!', len(cfgs))
@@ -340,16 +362,153 @@ class MobilerakerCompanion:
     async def _push_and_clear_faulty(self, dtos: List[DeviceRequestDto]):
         if self._pre_notification_gcode:
             await self._send_gcode(self._pre_notification_gcode)
+        response: Optional[requests.Response] = None
         try:
             if dtos:
                 request = FcmRequestDto(dtos)
                 response = self._fcm_client.push(request)
-            # todo: remove faulty token lol
         except requests.exceptions.RequestException as err:
             self._logger.error(
                 "Could not push notifications to mobileraker backend, %s: %s", type(err), err)
         if self._post_notification_gcode:
             await self._send_gcode(self._post_notification_gcode)
+        if response is not None:
+            await self._remove_unregistered_devices(dtos, response)
+
+    async def _remove_unregistered_devices(self, dtos: List[DeviceRequestDto], response: requests.Response) -> None:
+        """
+        Marks the device entries whose FCM token the backend reported as unregistered (app uninstalled or token rotated)
+        and pauses pushes to them. The entry is kept for now: the app only syncs single fields, so deleting it right
+        away would lose the settings of a device that just has not synced its new token yet.
+        """
+        try:
+            body = CompanionResponseDto.fromJSON(response.json())
+        except ValueError:
+            self._logger.warning(
+                "Could not parse the mobileraker backend response, skipping clean-up of unregistered devices")
+            return
+
+        stale_tokens = set(body.unregistered_tokens)
+        if not stale_tokens:
+            return
+
+        stale_devices = sorted({(dto.printer_id, dto.token) for dto in dtos if dto.token in stale_tokens})
+        self._logger.info(
+            "Backend reported %i unregistered FCM token(s), affecting %i device entries", len(stale_tokens), len(stale_devices))
+        for machine_id, token in stale_devices:
+            await self._mark_device_unregistered(machine_id, token)
+
+    async def _mark_device_unregistered(self, machine_id: str, stale_token: str) -> None:
+        """
+        Marks fcm.<machine_id> with the current time and empties its fcmToken, but only if the entry still holds the
+        stale token: the app may have synced a fresh token since the notifications were sent. Entries with an empty
+        fcmToken are skipped by the evaluation; the app overwrites the field when it syncs a new token, and the daily
+        clean-up then drops the marker (or deletes the entry once it stayed unregistered for the retention period).
+
+        The marker is written first, so a failure in between never leaves an empty token without a marker.
+        """
+        prefix = f"fcm.{machine_id}"
+        try:
+            response, k_error = await self._jrpc.send_and_receive_method(
+                "server.database.get_item", {"namespace": "mobileraker", "key": f"{prefix}.fcmToken"})
+            if k_error:
+                self._logger.warning(
+                    "Could not read FCM token of device entry %s, moonraker returned error %s", machine_id, k_error)
+                return
+            if response["result"]["value"] != stale_token:
+                self._logger.info(
+                    "Device entry %s got a new FCM token in the meantime, keeping it", machine_id)
+                return
+
+            marked_at = datetime.now(timezone.utc).isoformat()
+            for field, value in ((UNREGISTERED_MARKER_FIELD, marked_at), ("fcmToken", "")):
+                _, k_error = await self._jrpc.send_and_receive_method(
+                    "server.database.post_item", {"namespace": "mobileraker", "key": f"{prefix}.{field}", "value": value})
+                if k_error:
+                    self._logger.warning(
+                        "Could not write %s of device entry %s, moonraker returned error %s", field, machine_id, k_error)
+                    return
+            self._logger.info(
+                "Device entry %s: FCM token %s... is no longer registered. Pushes are paused until the app syncs a new "
+                "token; the entry is deleted if that does not happen within %i days",
+                machine_id, stale_token[:8], UNREGISTERED_ENTRY_RETENTION.days)
+        except (ConnectionError, asyncio.TimeoutError, KeyError, TypeError) as err:
+            self._logger.warning(
+                "Could not mark device entry %s as unregistered, %s: %s", machine_id, type(err), err)
+
+    async def _run_unregistered_device_cleanup(self) -> None:
+        while True:
+            try:
+                await self._cleanup_unregistered_devices()
+            except Exception:
+                self._logger.exception("Clean-up of unregistered device entries failed")
+            await asyncio.sleep(UNREGISTERED_CLEANUP_INTERVAL_SECONDS)
+
+    async def _cleanup_unregistered_devices(self, now: Optional[datetime] = None) -> None:
+        """
+        Handles every device entry carrying the unregistered marker:
+        - fcmToken set again: the app synced a new token, so only the marker is removed.
+        - fcmToken empty and marked longer than the retention period: the whole fcm.<uuid> entry is deleted.
+        - otherwise it is left alone. A marker that cannot be parsed is reset to now, so the entry still expires.
+        """
+        now = now or datetime.now(timezone.utc)
+        try:
+            response, k_error = await self._jrpc.send_and_receive_method(
+                "server.database.get_item", {"namespace": "mobileraker", "key": "fcm"})
+            if k_error:
+                self._logger.warning(
+                    "Could not fetch device entries for clean-up, moonraker returned error %s", k_error)
+                return
+            raw_cfgs = response["result"]["value"]
+        except (ConnectionError, asyncio.TimeoutError, KeyError, TypeError) as err:
+            self._logger.warning("Could not fetch device entries for clean-up, %s: %s", type(err), err)
+            return
+        if not isinstance(raw_cfgs, dict):
+            return
+
+        for machine_id, entry in list(raw_cfgs.items()):
+            if not is_valid_uuid(machine_id) or not isinstance(entry, dict) or UNREGISTERED_MARKER_FIELD not in entry:
+                continue
+            prefix = f"fcm.{machine_id}"
+            if entry.get("fcmToken"):
+                if await self._db_call("server.database.delete_item", f"{prefix}.{UNREGISTERED_MARKER_FIELD}"):
+                    self._logger.info("Device entry %s synced a new FCM token, removed its unregistered marker", machine_id)
+                continue
+
+            marked_at = self._parse_marker(entry[UNREGISTERED_MARKER_FIELD])
+            if marked_at is None:
+                await self._db_call("server.database.post_item", f"{prefix}.{UNREGISTERED_MARKER_FIELD}", now.isoformat())
+                continue
+            if now - marked_at >= UNREGISTERED_ENTRY_RETENTION:
+                if await self._db_call("server.database.delete_item", prefix):
+                    self._logger.info(
+                        "Deleted device entry %s (%s): its FCM token stayed unregistered since %s",
+                        machine_id, entry.get("machineName"), marked_at.date())
+
+    @staticmethod
+    def _parse_marker(value: Any) -> Optional[datetime]:
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+    async def _db_call(self, method: str, key: str, value: Any = None) -> bool:
+        """Runs one moonraker DB call on the mobileraker namespace; returns False (and logs) on any error."""
+        params: Dict[str, Any] = {"namespace": "mobileraker", "key": key}
+        if value is not None:
+            params["value"] = value
+        try:
+            _, k_error = await self._jrpc.send_and_receive_method(method, params)
+        except (ConnectionError, asyncio.TimeoutError) as err:
+            self._logger.warning("%s %s failed, %s: %s", method, key, type(err), err)
+            return False
+        if k_error:
+            self._logger.warning("%s %s failed, moonraker returned error %s", method, key, k_error)
+            return False
+        return True
 
     async def _send_gcode(self, gcode: str) -> None:
         try:
