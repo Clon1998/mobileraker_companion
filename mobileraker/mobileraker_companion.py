@@ -3,7 +3,7 @@ import asyncio
 import base64
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Coroutine, Dict, List, Optional, Set, Union
 import time
 import uuid
 
@@ -32,6 +32,16 @@ from mobileraker.util.notification_placeholders import replace_placeholders
 UNREGISTERED_MARKER_FIELD = 'fcmTokenUnregisteredAt'
 UNREGISTERED_ENTRY_RETENTION = timedelta(days=30)
 UNREGISTERED_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
+
+# The app might start the live activity on its own if it is open, so give it a chance to do so first
+LIVE_ACTIVITY_START_DELAY_SECONDS = 20
+# iOS ends live activities after 8 hours, so longer prints need a new one before that
+LIVE_ACTIVITY_MAX_AGE = timedelta(hours=7, minutes=30)
+# How often to ask the backend for the update token of a just started activity. Regular updates also ask for it.
+LIVE_ACTIVITY_TOKEN_POLL_SECONDS = 60
+LIVE_ACTIVITY_TOKEN_POLL_ATTEMPTS = 30
+# Waiting times before each attempt to end live activities again if the backend was not reachable
+LIVE_ACTIVITY_END_RETRY_SECONDS = (60, 5 * 60, 15 * 60)
 
 
 class MobilerakerCompanion:
@@ -81,6 +91,11 @@ class MobilerakerCompanion:
         self._unregistered_cleanup_task: Optional[asyncio.Task] = None
         # Random id of this printer's companion, kept in moonraker's DB (fcm.client.companionId). Loaded on connect.
         self._companion_id: Optional[str] = None
+        # Machine ids with a scheduled remote start of a live activity
+        self._live_activity_starts: Dict[str, asyncio.Task] = {}
+        # Machine id -> state of the live activity this companion started, see LiveActivityConfig
+        self._live_activity_states: Dict[str, Dict[str, Any]] = {}
+        self._background_tasks: Set[asyncio.Task] = set()
 
         self._logger.info('MobilerakerCompanion client created for %s, it will ignore the following sensors: %s',
                           printer_name, exclude_sensors)
@@ -150,6 +165,8 @@ class MobilerakerCompanion:
         self._last_snapshot = snapshot
 
         app_cfgs = await self._fetch_app_cfgs()
+        ended_live_activities: List[str] = []
+        outdated_live_activities: List[DeviceNotificationEntry] = []
 
         device_requests: List[DeviceRequestDto] = []
 
@@ -161,6 +178,8 @@ class MobilerakerCompanion:
                 continue
             self._logger.info(
                 'Evaluate for machineID %s, cfg.version: %s , cfg.snap: %s, cfg.settings: %s', cfg.machine_id, cfg.version, cfg.snap, cfg.settings)
+
+            self._sync_live_activity_state(cfg, snapshot)
 
             # Use device-specific exclude_filament_sensors if available
             exclude_sensors = cfg.settings.exclude_filament_sensors if hasattr(cfg.settings, 'exclude_filament_sensors') else self.exclude_sensors
@@ -220,8 +239,21 @@ class MobilerakerCompanion:
             await self._update_app_snapshot(cfg, snapshot, result.has_progress_notification, result.has_progressbar_notification, result.has_live_activity)
             await self._clean_up_apns(cfg, snapshot)
 
+            if snapshot.print_state not in ['printing', 'paused']:
+                if cfg.live_activity.is_running:
+                    ended_live_activities.append(cfg.machine_id)
+            elif self._can_start_live_activity(cfg, snapshot):
+                self._schedule_live_activity_start(cfg.machine_id)
+            elif self._must_replace_live_activity(cfg, snapshot):
+                outdated_live_activities.append(cfg)
+
         if device_requests:
             await self._push_and_clear_faulty(device_requests)
+
+        for machine_id in ended_live_activities:
+            await self._write_live_activity_state(machine_id, None)
+        for cfg in outdated_live_activities:
+            await self._push_live_activity_start(cfg, snapshot)
         
         self._logger.info('---- Completed Evaluations Task! ----')
 
@@ -380,6 +412,194 @@ class MobilerakerCompanion:
                 "Could not fetch app cfgs from moonraker, %s: %s", type(err), err)
             return []
 
+    def _sync_live_activity_state(self, cfg: DeviceNotificationEntry, snapshot: PrinterSnapshot) -> None:
+        """Adjusts the state of the remotely started live activity in the entry to what the companion knows."""
+        if not cfg.live_activity.is_running:
+            # The app rewrites the whole entry on some changes, which must not start a second activity
+            cfg.live_activity.state = self._live_activity_states.get(cfg.machine_id)
+        file = cfg.live_activity.file
+        if snapshot.print_state in ['printing', 'paused'] and file and snapshot.filename and file != snapshot.filename:
+            # Left over from another print, e.g. it ended while the companion was not running
+            cfg.live_activity.state = None
+            self._live_activity_states.pop(cfg.machine_id, None)
+
+    def _can_start_live_activity(self, cfg: DeviceNotificationEntry, snapshot: PrinterSnapshot) -> bool:
+        return (snapshot.print_state == 'printing'
+                and cfg.live_activity.can_start
+                and not cfg.live_activity.is_running
+                # Already started by the app
+                and not (cfg.apns is not None and cfg.apns.liveActivity))
+
+    def _must_replace_live_activity(self, cfg: DeviceNotificationEntry, snapshot: PrinterSnapshot) -> bool:
+        started_at = cfg.live_activity.started_at
+        return (snapshot.print_state in ['printing', 'paused']
+                and cfg.live_activity.can_start
+                and started_at is not None
+                and datetime.now(timezone.utc) - started_at >= LIVE_ACTIVITY_MAX_AGE
+                # Without a token the old one can not be ended, and the new one would most likely not be updated either
+                and bool(self._live_activity_token(cfg)))
+
+    @staticmethod
+    def _live_activity_token(cfg: DeviceNotificationEntry) -> str:
+        return (cfg.apns.liveActivity if cfg.apns is not None else '') or cfg.live_activity.token
+
+    def _schedule_live_activity_start(self, machine_id: str) -> None:
+        if machine_id in self._live_activity_starts:
+            return
+        self._logger.info('Starting live activity for %s in %is', machine_id, LIVE_ACTIVITY_START_DELAY_SECONDS)
+        task = self.loop.create_task(self._start_live_activity(machine_id))
+        self._live_activity_starts[machine_id] = task
+        task.add_done_callback(lambda _: self._live_activity_starts.pop(machine_id, None))
+
+    async def _start_live_activity(self, machine_id: str) -> None:
+        try:
+            await asyncio.sleep(LIVE_ACTIVITY_START_DELAY_SECONDS)
+
+            snapshot = self._last_snapshot
+            cfg = await self._fetch_app_cfg(machine_id)
+            if snapshot is None or cfg is None or not cfg.fcm_token:
+                return
+            self._sync_live_activity_state(cfg, snapshot)
+            if not self._can_start_live_activity(cfg, snapshot):
+                self._logger.info('Live activity for %s does not need to be started anymore', machine_id)
+                return
+            await self._push_live_activity_start(cfg, snapshot)
+        except Exception:
+            self._logger.exception('Unexpected error while starting live activity for %s', machine_id)
+
+    async def _push_live_activity_start(self, cfg: DeviceNotificationEntry, snapshot: PrinterSnapshot) -> None:
+        """Starts a live activity via push. If one is already running, it is replaced."""
+        machine_id = cfg.machine_id
+        old_state = cfg.live_activity.state
+        notifications: List[ContentDto] = []
+        if old_state is not None:
+            notifications.append(self._live_activity_content(cfg, snapshot, 'end', self._live_activity_token(cfg), dismiss=True))
+        notifications.append(self._live_activity_content(
+            cfg, snapshot, 'start', cfg.live_activity.push_to_start,
+            attributes=cfg.live_activity.attributes,
+            alert_title=translate_replace_placeholders('state_title', cfg, snapshot, self.companion_config),
+            alert_body=translate_replace_placeholders('state_printing_body', cfg, snapshot, self.companion_config),
+        ))
+
+        # Written first: without it the next evaluation would start another activity
+        state = {"startedAt": datetime.now(timezone.utc).isoformat(), "file": snapshot.filename, "token": ""}
+        if not await self._write_live_activity_state(machine_id, state):
+            return
+        try:
+            response = await self._push_live_activity(cfg, notifications)
+            failed = response is not None and machine_id in self._parse_response(response).failed_live_activity_starts
+        except requests.exceptions.RequestException as err:
+            self._logger.error("Could not start live activity for %s, %s: %s", machine_id, type(err), err)
+            failed = True
+        if failed:
+            self._logger.warning('Live activity for %s was not started, the next evaluation tries again', machine_id)
+            await self._write_live_activity_state(machine_id, old_state)
+            return
+        self._logger.info('Requested %s of live activity for %s', 'start' if old_state is None else 'replacement', machine_id)
+        if old_state is not None and cfg.apns is not None:
+            # Belongs to the replaced activity
+            await self._db_call("server.database.delete_item", f"fcm.{machine_id}.apns")
+        self._create_background_task(self._poll_live_activity_token(machine_id, state))
+
+    async def _poll_live_activity_token(self, machine_id: str, state: Dict[str, Any]) -> None:
+        """Asks the backend for the update token of a just started activity, so updates do not have to wait for it."""
+        for _ in range(LIVE_ACTIVITY_TOKEN_POLL_ATTEMPTS):
+            await asyncio.sleep(LIVE_ACTIVITY_TOKEN_POLL_SECONDS)
+            # Ended or replaced
+            if self._live_activity_states.get(machine_id) is not state:
+                return
+            snapshot = self._last_snapshot
+            cfg = await self._fetch_app_cfg(machine_id)
+            if snapshot is None or cfg is None or not cfg.fcm_token:
+                continue
+            if state['token'] or self._live_activity_token(cfg):
+                return
+            try:
+                await self._push_live_activity(cfg, [self._live_activity_content(cfg, snapshot, 'update', '')])
+            except requests.exceptions.RequestException as err:
+                self._logger.warning("Could not ask for live activity token of %s, %s: %s", machine_id, type(err), err)
+
+    async def _retry_live_activity_end(self, dtos: List[DeviceRequestDto]) -> None:
+        for delay in LIVE_ACTIVITY_END_RETRY_SECONDS:
+            await asyncio.sleep(delay)
+            if self._last_snapshot is None or self._last_snapshot.print_state in ['printing', 'paused']:
+                # Would end the activity of the new print
+                return
+            try:
+                await self._push_in_background(dtos)
+                self._logger.info('Ended live activities of %i device(s) after a failed attempt', len(dtos))
+                return
+            except requests.exceptions.RequestException as err:
+                self._logger.warning("Could not end live activities, %s: %s", type(err), err)
+
+    def _live_activity_content(self, cfg: DeviceNotificationEntry, snapshot: PrinterSnapshot, event: str, token: str,
+                               **kwargs: Any) -> LiveActivityContentDto:
+        return LiveActivityContentDto(
+            event,
+            token,
+            snapshot.progress or 0,
+            snapshot.calc_eta_seconds_utc(cfg.settings.eta_sources),
+            snapshot.print_state,
+            snapshot.filename,
+            **kwargs,
+        )
+
+    async def _push_live_activity(self, cfg: DeviceNotificationEntry, notifications: List[ContentDto]) -> Optional[requests.Response]:
+        dtos = [DeviceRequestDto(version=2, printer_id=cfg.machine_id, token=cfg.fcm_token, notifcations=notifications)]
+        response = await self._push_in_background(dtos)
+        if response is not None:
+            await self._save_live_activity_tokens(dtos, response)
+        return response
+
+    @staticmethod
+    def _parse_response(response: requests.Response) -> CompanionResponseDto:
+        try:
+            return CompanionResponseDto.fromJSON(response.json())
+        except ValueError:
+            return CompanionResponseDto()
+
+    async def _push_in_background(self, dtos: List[DeviceRequestDto]) -> Optional[requests.Response]:
+        request = FcmRequestDto(dtos, companion_id=self._companion_id)
+        return await self.loop.run_in_executor(None, self._fcm_client.push, request)
+
+    async def _write_live_activity_state(self, machine_id: str, state: Optional[Dict[str, Any]]) -> bool:
+        key = f"fcm.{machine_id}.liveActivity.state"
+        if state is None:
+            self._live_activity_states.pop(machine_id, None)
+            return await self._db_call("server.database.delete_item", key)
+        if not await self._db_call("server.database.post_item", key, state):
+            return False
+        self._live_activity_states[machine_id] = state
+        return True
+
+    async def _save_live_activity_tokens(self, dtos: List[DeviceRequestDto], response: requests.Response) -> None:
+        """Keeps the update tokens the app uploaded to the backend, so they survive a restart of the backend."""
+        tokens = self._parse_response(response).live_activity_tokens
+        for dto in dtos:
+            token = tokens.get(dto.printer_id)
+            if not token:
+                continue
+            if any(isinstance(n, LiveActivityContentDto) and n.token != token for n in dto.notifcations):
+                self._logger.info('Received new live activity token for %s', dto.printer_id)
+                if dto.printer_id in self._live_activity_states:
+                    self._live_activity_states[dto.printer_id]['token'] = token
+                await self._db_call("server.database.post_item", f"fcm.{dto.printer_id}.liveActivity.state.token", token)
+
+    async def _fetch_app_cfg(self, machine_id: str) -> Optional[DeviceNotificationEntry]:
+        return next((c for c in await self._fetch_app_cfgs() if c.machine_id == machine_id), None)
+
+    def _create_background_task(self, coro: Coroutine[Any, Any, None]) -> None:
+        async def run() -> None:
+            try:
+                await coro
+            except Exception:
+                self._logger.exception('Background task failed')
+
+        # The loop only keeps weak references
+        task = self.loop.create_task(run())
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     async def _remove_old_fcm_cfg(self, machine_id: str) -> None:
         try:
             await self._jrpc.send_method(
@@ -403,10 +623,18 @@ class MobilerakerCompanion:
         except requests.exceptions.RequestException as err:
             self._logger.error(
                 "Could not push notifications to mobileraker backend, %s: %s", type(err), err)
+            ends: List[DeviceRequestDto] = []
+            for dto in dtos:
+                end = [n for n in dto.notifcations if isinstance(n, LiveActivityContentDto) and n.live_activity_event == 'end']
+                if end:
+                    ends.append(DeviceRequestDto(version=dto.version, printer_id=dto.printer_id, token=dto.token, notifcations=list(end)))
+            if ends:
+                self._create_background_task(self._retry_live_activity_end(ends))
         if self._post_notification_gcode:
             await self._send_gcode(self._post_notification_gcode)
         if response is not None:
             await self._remove_unregistered_devices(dtos, response)
+            await self._save_live_activity_tokens(dtos, response)
 
     async def _remove_unregistered_devices(self, dtos: List[DeviceRequestDto], response: requests.Response) -> None:
         """

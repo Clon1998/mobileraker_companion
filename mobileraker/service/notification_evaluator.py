@@ -236,8 +236,11 @@ class NotificationEvaluator:
             The live activity content, if any.
         """
         # If uuid is none or empty return
-        if cfg.apns is None or not cfg.apns.liveActivity:
+        token = cfg.apns.liveActivity if cfg.apns is not None else ''
+        if not token and not cfg.live_activity.is_running:
             return None
+        # A remotely started activity is updated even without a token: the backend may already have got it from the app
+        token = token or cfg.live_activity.token
 
         progress = cur_snap.progress
         if progress is None:
@@ -266,7 +269,7 @@ class NotificationEvaluator:
 
         return LiveActivityContentDto(
             remote_event,
-            cfg.apns.liveActivity,
+            token,
             progress,
             cur_snap.calc_eta_seconds_utc(cfg.settings.eta_sources),
             cur_snap.print_state,
