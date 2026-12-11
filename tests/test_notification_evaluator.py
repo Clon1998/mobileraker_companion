@@ -271,6 +271,31 @@ class TestNotificationEvaluator(unittest.TestCase):
         self.assertIsInstance(result, LiveActivityContentDto)
         self.assertEqual(result.live_activity_event, "end")
 
+    def test_evaluate_live_activity_end_event_without_progress(self):
+        """Test live activity end event when Klipper already reset the progress, e.g. of a cancelled print."""
+        self.device_cfg.snap.state = "printing"
+        self.device_cfg.snap.progress_live_activity = 25
+
+        for state in ["cancelled", "error", "standby", "complete"]:
+            with self.subTest(state=state):
+                snapshot = self._create_test_snapshot(print_state=state, progress=0)
+
+                result = self.evaluator.evaluate_live_activity_update(self.device_cfg, snapshot, None)
+
+                self.assertIsInstance(result, LiveActivityContentDto)
+                self.assertEqual(result.live_activity_event, "end")
+                self.assertEqual(result.progress, 25)
+                self.assertEqual(result.print_state, state)
+
+    def test_evaluate_live_activity_without_progress_and_state_change(self):
+        """Test that nothing is sent without progress while printing or idle."""
+        for last_state, state in [("standby", "printing"), ("printing", "printing"), ("standby", "standby")]:
+            with self.subTest(last_state=last_state, state=state):
+                self.device_cfg.snap.state = last_state
+                snapshot = self._create_test_snapshot(print_state=state, progress=0)
+
+                self.assertIsNone(self.evaluator.evaluate_live_activity_update(self.device_cfg, snapshot, None))
+
     @patch('mobileraker.service.notification_evaluator.replace_placeholders')
     def test_evaluate_custom_notification_m117(self, mock_replace):
         """Test custom M117 notification."""

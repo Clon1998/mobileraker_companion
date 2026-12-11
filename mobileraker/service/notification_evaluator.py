@@ -239,8 +239,12 @@ class NotificationEvaluator:
         if cfg.apns is None or not cfg.apns.liveActivity:
             return None
 
-        if cur_snap.progress is None:
-            return None
+        progress = cur_snap.progress
+        if progress is None:
+            # Klipper unloads the file of a cancelled print, so there is no progress anymore. The activity still has to end
+            if cur_snap.print_state in ["printing", "paused"] or cfg.snap.state == cur_snap.print_state:
+                return None
+            progress = max(0, cfg.snap.progress_live_activity)
 
         # Calculate the eta delta based on the estimated time of the current file or 15 minutes (whichever is higher)
         eta_delta = max(15, cur_snap.eta_window) if cur_snap.eta_window is not None else 15
@@ -251,7 +255,7 @@ class NotificationEvaluator:
         eta_update = last_remaining_time is None and cur_remaining_time is not None or last_remaining_time is not None and cur_remaining_time is not None and \
                     abs(last_remaining_time - cur_remaining_time) > eta_delta
 
-        perc_interval_reached = normalized_progress_interval_reached(cfg.snap.progress_live_activity, cur_snap.progress, self.remote_config.increments)
+        perc_interval_reached = normalized_progress_interval_reached(cfg.snap.progress_live_activity, progress, self.remote_config.increments)
         time_interval_reached = (datetime.now() - cfg.snap.last_progress_live_activity).seconds >= self.remote_config.interval and cur_snap.print_state in ["printing", "paused"]
 
         # The live activity can be updated more frequently. Max however in 5 percent steps or if there was a state change
@@ -263,7 +267,7 @@ class NotificationEvaluator:
         return LiveActivityContentDto(
             remote_event,
             cfg.apns.liveActivity,
-            cur_snap.progress,
+            progress,
             cur_snap.calc_eta_seconds_utc(cfg.settings.eta_sources),
             cur_snap.print_state,
             cur_snap.filename,
