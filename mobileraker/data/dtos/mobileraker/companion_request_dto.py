@@ -78,12 +78,16 @@ class ProgressNotificationContentDto(ContentDto):
 
 class LiveActivityContentDto(ContentDto):
     def __init__(self,
-                 live_activity_event: Optional[str],  # update or end
+                 live_activity_event: Optional[str],  # start, update or end
                  token: str,
                  progress: float,  # (0.0 - 1.0)
                  eta: Optional[int],  # seconds since unix epoch
                  print_state: str,
                  file: Optional[str] = None,
+                 attributes: Optional[Dict[str, Any]] = None,  # start only
+                 alert_title: Optional[str] = None,  # start only
+                 alert_body: Optional[str] = None,  # start only
+                 dismiss: bool = False,  # end only: remove the activity instead of leaving it on the lock screen
                  ):
         super().__init__()
         self.live_activity_event: Optional[str] = live_activity_event
@@ -92,6 +96,10 @@ class LiveActivityContentDto(ContentDto):
         self.eta: Optional[int] = eta
         self.print_state: str = print_state
         self.file: Optional[str] = file
+        self.attributes: Optional[Dict[str, Any]] = attributes
+        self.alert_title: Optional[str] = alert_title
+        self.alert_body: Optional[str] = alert_body
+        self.dismiss: bool = dismiss
 
     def toJSON(self) -> Dict[str, Any]:
         json = {
@@ -104,6 +112,14 @@ class LiveActivityContentDto(ContentDto):
             json['eta'] = self.eta
         if self.file is not None:
             json['file'] = self.file
+        if self.attributes is not None:
+            json['attributes'] = self.attributes
+        if self.alert_title is not None:
+            json['alertTitle'] = self.alert_title
+        if self.alert_body is not None:
+            json['alertBody'] = self.alert_body
+        if self.dismiss:
+            json['dismiss'] = True
         return json
 
     def __str__(self):

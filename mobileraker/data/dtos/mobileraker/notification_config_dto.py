@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 # "5f4d11e8-ad41-4126-88ff-7593b68555d9": {
@@ -28,6 +28,10 @@ from typing import Any, Dict, List, Optional, Set
 #       "lastModified": "",
 #       "liveActivity": ""
 #     },
+#     "liveActivity": {
+#       "device": {"pushToStart": "", "attributes": {}},
+#       "state": {"startedAt": "", "file": "", "token": ""}
+#     },
 #     "version": "2.6.11-android"
 # }
 
@@ -47,6 +51,7 @@ class DeviceNotificationEntry:
         self.settings: NotificationSettings
         self.snap: NotificationSnap
         self.apns: Optional[APNs] = None
+        self.live_activity: LiveActivityConfig = LiveActivityConfig()
 
     @staticmethod
     def fromJSON(machine_id: str, json: Dict[str, Any]) -> 'DeviceNotificationEntry':
@@ -62,6 +67,7 @@ class DeviceNotificationEntry:
         cfg.snap = NotificationSnap.fromJSON(
             json['snap']) if 'snap' in json and json['snap'] else NotificationSnap()
         cfg.apns = APNs.fromJSON(json['apns']) if 'apns' in json and json['apns'] else None
+        cfg.live_activity = LiveActivityConfig.fromJSON(json.get('liveActivity'))
         cfg.version = json['version'] if 'version' in json else None
 
         if 'timeFormat' in json:
@@ -329,3 +335,73 @@ class APNs:
         return (
             self.liveActivity == other.liveActivity
         )
+
+
+#     "liveActivity": {
+#       "device": {                  -> written by the app
+#         "pushToStart": "",
+#         "attributes": {}
+#       },
+#       "state": {                   -> written by the companion, exists while a remotely started activity runs
+#         "startedAt": "2026-12-11T10:15:03+00:00",
+#         "file": "benchy.gcode",
+#         "token": ""                -> update token, empty until the app uploaded it to the backend
+#       }
+#     }
+
+
+class LiveActivityConfig:
+    """Everything needed to start live activities via push, and the state of the one that is currently running."""
+
+    def __init__(self,
+                 push_to_start: str = '',
+                 attributes: Optional[Dict[str, Any]] = None,
+                 state: Optional[Dict[str, Any]] = None,
+                 ):
+        self.push_to_start: str = push_to_start
+        self.attributes: Optional[Dict[str, Any]] = attributes
+        self.state: Optional[Dict[str, Any]] = state
+
+    @staticmethod
+    def fromJSON(json: Any) -> 'LiveActivityConfig':
+        # Must not fail: the device would not receive any notification anymore
+        if not isinstance(json, dict):
+            return LiveActivityConfig()
+        device = json.get('device')
+        if not isinstance(device, dict):
+            device = {}
+        push_to_start = device.get('pushToStart')
+        attributes = device.get('attributes')
+        state = json.get('state')
+        return LiveActivityConfig(
+            push_to_start=push_to_start if isinstance(push_to_start, str) else '',
+            attributes=attributes if isinstance(attributes, dict) else None,
+            state=state if isinstance(state, dict) else None,
+        )
+
+    @property
+    def can_start(self) -> bool:
+        return bool(self.push_to_start) and self.attributes is not None
+
+    @property
+    def is_running(self) -> bool:
+        return self.state is not None
+
+    @property
+    def file(self) -> str:
+        return (self.state or {}).get('file') or ''
+
+    @property
+    def token(self) -> str:
+        return (self.state or {}).get('token') or ''
+
+    @property
+    def started_at(self) -> Optional[datetime]:
+        try:
+            started_at = datetime.fromisoformat((self.state or {})['startedAt'])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return started_at if started_at.tzinfo else started_at.replace(tzinfo=timezone.utc)
+
+    def __str__(self):
+        return f'{type(self).__name__}(can_start={self.can_start}, is_running={self.is_running}, has_token={bool(self.token)})'
