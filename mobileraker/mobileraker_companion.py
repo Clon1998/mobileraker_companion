@@ -33,8 +33,6 @@ UNREGISTERED_MARKER_FIELD = 'fcmTokenUnregisteredAt'
 UNREGISTERED_ENTRY_RETENTION = timedelta(days=30)
 UNREGISTERED_CLEANUP_INTERVAL_SECONDS = 24 * 60 * 60
 
-# The app might start the live activity on its own if it is open, so give it a chance to do so first
-LIVE_ACTIVITY_START_DELAY_SECONDS = 20
 # iOS ends live activities after 8 hours, so longer prints need a new one before that
 LIVE_ACTIVITY_MAX_AGE = timedelta(hours=7, minutes=30)
 # How often to ask the backend for the update token of a just started activity. Regular updates also ask for it.
@@ -91,8 +89,6 @@ class MobilerakerCompanion:
         self._unregistered_cleanup_task: Optional[asyncio.Task] = None
         # Random id of this printer's companion, kept in moonraker's DB (fcm.client.companionId). Loaded on connect.
         self._companion_id: Optional[str] = None
-        # Machine ids with a scheduled remote start of a live activity
-        self._live_activity_starts: Dict[str, asyncio.Task] = {}
         # Machine id -> state of the live activity this companion started, see LiveActivityConfig
         self._live_activity_states: Dict[str, Dict[str, Any]] = {}
         self._background_tasks: Set[asyncio.Task] = set()
@@ -162,11 +158,12 @@ class MobilerakerCompanion:
             return
         self._logger.info(
             'Snapshot passed threshold. LastSnap: %s, NewSnap: %s', self._last_snapshot, snapshot)
+        last_snapshot = self._last_snapshot
         self._last_snapshot = snapshot
 
         app_cfgs = await self._fetch_app_cfgs()
         ended_live_activities: List[str] = []
-        outdated_live_activities: List[DeviceNotificationEntry] = []
+        live_activities_to_start: List[DeviceNotificationEntry] = []
 
         device_requests: List[DeviceRequestDto] = []
 
@@ -186,7 +183,7 @@ class MobilerakerCompanion:
             
             # Evaluate all notifications for this device
             result = self._notification_evaluator.evaluate_all_notifications_for_device(
-                cfg, snapshot, self._last_snapshot, exclude_sensors
+                cfg, snapshot, last_snapshot, exclude_sensors
             )
 
             # Handle live activity side effect
@@ -242,17 +239,15 @@ class MobilerakerCompanion:
             if snapshot.print_state not in ['printing', 'paused']:
                 if cfg.live_activity.is_running:
                     ended_live_activities.append(cfg.machine_id)
-            elif self._can_start_live_activity(cfg, snapshot):
-                self._schedule_live_activity_start(cfg.machine_id)
-            elif self._must_replace_live_activity(cfg, snapshot):
-                outdated_live_activities.append(cfg)
+            elif self._can_start_live_activity(cfg, snapshot) or self._must_replace_live_activity(cfg, snapshot):
+                live_activities_to_start.append(cfg)
 
         if device_requests:
             await self._push_and_clear_faulty(device_requests)
 
         for machine_id in ended_live_activities:
             await self._write_live_activity_state(machine_id, None)
-        for cfg in outdated_live_activities:
+        for cfg in live_activities_to_start:
             await self._push_live_activity_start(cfg, snapshot)
         
         self._logger.info('---- Completed Evaluations Task! ----')
@@ -442,30 +437,6 @@ class MobilerakerCompanion:
     @staticmethod
     def _live_activity_token(cfg: DeviceNotificationEntry) -> str:
         return (cfg.apns.liveActivity if cfg.apns is not None else '') or cfg.live_activity.token
-
-    def _schedule_live_activity_start(self, machine_id: str) -> None:
-        if machine_id in self._live_activity_starts:
-            return
-        self._logger.info('Starting live activity for %s in %is', machine_id, LIVE_ACTIVITY_START_DELAY_SECONDS)
-        task = self.loop.create_task(self._start_live_activity(machine_id))
-        self._live_activity_starts[machine_id] = task
-        task.add_done_callback(lambda _: self._live_activity_starts.pop(machine_id, None))
-
-    async def _start_live_activity(self, machine_id: str) -> None:
-        try:
-            await asyncio.sleep(LIVE_ACTIVITY_START_DELAY_SECONDS)
-
-            snapshot = self._last_snapshot
-            cfg = await self._fetch_app_cfg(machine_id)
-            if snapshot is None or cfg is None or not cfg.fcm_token:
-                return
-            self._sync_live_activity_state(cfg, snapshot)
-            if not self._can_start_live_activity(cfg, snapshot):
-                self._logger.info('Live activity for %s does not need to be started anymore', machine_id)
-                return
-            await self._push_live_activity_start(cfg, snapshot)
-        except Exception:
-            self._logger.exception('Unexpected error while starting live activity for %s', machine_id)
 
     async def _push_live_activity_start(self, cfg: DeviceNotificationEntry, snapshot: PrinterSnapshot) -> None:
         """Starts a live activity via push. If one is already running, it is replaced."""

@@ -249,8 +249,8 @@ class NotificationEvaluator:
                 return None
             progress = max(0, cfg.snap.progress_live_activity)
 
-        # Calculate the eta delta based on the estimated time of the current file or 15 minutes (whichever is higher)
-        eta_delta = max(15, cur_snap.eta_window) if cur_snap.eta_window is not None else 15
+        # Calculate the eta delta based on the estimated time of the current file or 15 minutes (whichever is higher), in seconds
+        eta_delta = 60 * (max(15, cur_snap.eta_window) if cur_snap.eta_window is not None else 15)
 
         last_remaining_time = last_snapshot.remaining_time_avg(cfg.settings.eta_sources) if last_snapshot is not None else None
         cur_remaining_time = cur_snap.remaining_time_avg(cfg.settings.eta_sources)

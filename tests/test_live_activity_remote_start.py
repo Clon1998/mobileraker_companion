@@ -34,7 +34,7 @@ class TestLiveActivityRemoteStart(unittest.TestCase):
         self.companion._db_call = AsyncMock(side_effect=lambda *a: self.calls.append(a) or True)
         self.response = {}
         self.mock_fcm_client.push.side_effect = lambda _: MagicMock(json=lambda: self.response)
-        for name, value in (('START_DELAY_SECONDS', 0), ('TOKEN_POLL_SECONDS', 0), ('TOKEN_POLL_ATTEMPTS', 0), ('END_RETRY_SECONDS', (0, 0))):
+        for name, value in (('TOKEN_POLL_SECONDS', 0), ('TOKEN_POLL_ATTEMPTS', 0), ('END_RETRY_SECONDS', (0, 0))):
             self._patch(name, value)
 
     def tearDown(self):
@@ -52,9 +52,12 @@ class TestLiveActivityRemoteStart(unittest.TestCase):
         return integration.TestMobilerakerCompanionIntegration._create_test_snapshot(self, print_state=state, progress=progress)
 
     def _evaluate(self, state="printing", progress=50):
+        self._evaluate_snapshot(self._snapshot(state, progress))
+
+    def _evaluate_snapshot(self, snapshot):
         async def run():
-            await self.companion._evaluate(self._snapshot(state, progress))
-            while tasks := [*self.companion._live_activity_starts.values(), *self.companion._background_tasks]:
+            await self.companion._evaluate(snapshot)
+            while tasks := [*self.companion._background_tasks]:
                 await asyncio.gather(*tasks)
                 await asyncio.sleep(0)
 
@@ -115,6 +118,16 @@ class TestLiveActivityRemoteStart(unittest.TestCase):
         self._evaluate()
         self.assertIn(self.machine_id, self.companion._live_activity_states)
 
+    def test_updates_once_the_eta_is_available(self):
+        self.cfg.snap.progress_live_activity = 50
+        self.cfg.snap.last_progress_live_activity = datetime.now()
+        no_eta, eta = self._snapshot("printing", 50), self._snapshot("printing", 50)
+        no_eta.print_stats.print_duration = no_eta.print_stats.filament_used = 0
+        no_eta.current_file.estimated_time = None
+        for snapshot in (no_eta, eta):
+            self._evaluate_snapshot(snapshot)
+        self.assertEqual(["start", "update"], self._types())
+
     # Token
 
     def test_updates_without_token_and_saves_the_returned_one(self):
@@ -151,7 +164,7 @@ class TestLiveActivityRemoteStart(unittest.TestCase):
 
         async def fetch(machine_id):
             fetches.append(machine_id)
-            if len(fetches) == 2:
+            if len(fetches) == 1:
                 await self.companion._write_live_activity_state(machine_id, None)
             return await original(machine_id)
 
