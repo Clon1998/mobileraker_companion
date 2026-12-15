@@ -6,16 +6,20 @@ class ServerInfo:
     def __init__(
             self,
             klippy_state: str = "error",
-            message: Optional[str] = None
+            message: Optional[str] = None,
+            moonraker_version: Optional[str] = None
     ) -> None:
         super().__init__()
         self.klippy_state: str = klippy_state
         self.message: Optional[str] = message
+        self.moonraker_version: Optional[str] = moonraker_version
 
     def updateWith(self, json: Dict[str, Any]) -> 'ServerInfo':
         n = deepcopy(self)
         if "klippy_state" in json:
             n.klippy_state = json["klippy_state"]
+        if "moonraker_version" in json:
+            n.moonraker_version = json["moonraker_version"]
         if "result" in json:
             n.message = json["result"]
         return n

@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import subprocess
 import uuid
 from typing import Tuple, Optional
@@ -108,3 +109,20 @@ def to_klipper_object_identifier(string: str) -> Tuple[str, Optional[str]]:
     """
     parts = string.strip().split(None, 1)
     return parts[0].lower(), parts[1].strip() if len(parts) > 1 else None
+
+
+def parse_moonraker_version(version: str) -> Tuple[int, int, int, int]:
+    """
+    Parses a Moonraker version into a comparable tuple of (major, minor, patch, commits since the tag).
+
+    Args:
+        version (str): The version as reported by `server.info`, e.g. "v0.8.0-23-g18f5ff4-dirty" or "0.9.3".
+
+    Returns:
+        Tuple[int, int, int, int]: The parsed version, all zeros if the format is unknown (same as in the app).
+    """
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)(?:-(\d+))?", version)
+    if match is None:
+        return 0, 0, 0, 0
+    major, minor, patch, commits = match.groups(default="0")
+    return int(major), int(minor), int(patch), int(commits)

@@ -68,7 +68,7 @@ class MobilerakerCompanion:
         self._data_sync_service: DataSyncService = data_sync_service
         self._fcm_client: MobilerakerFcmClient = fcm_client
         self._default_snapshot_client: WebcamSnapshotClient = webcam_snapshot_client
-        self._webcam_manager = WebcamManager(jrpc)
+        self._webcam_manager = WebcamManager(jrpc, data_sync_service)
         self.printer_name: str = printer_name
         self.loop: AbstractEventLoop = loop
         self.companion_config: CompanionLocalConfig = companion_config
