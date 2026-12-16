@@ -143,7 +143,25 @@ _mobileraker_zhcn: Dict[str, str] = {
 
 
 
+_mobileraker_ru: Dict[str, str] = {
+    'print_progress_title': 'Прогресс печати $printer_name',
+    'print_progress_body': '$progress, Окончание: $a_eta, Слой: $cur_layer/$max_layer',
+    'state_title': 'Статус $printer_name изменён',
+    'state_printing_body': 'Начата печать файла: "$file"',
+    'state_paused_body': 'Печать приостановлена: "$file"',
+    'state_completed_body': 'Печать завершена: "$file"',
+    'state_error_body': 'Ошибка при печати файла: "$file"',
+    'state_standby_body': 'Принтер в режиме ожидания',
+    'state_resumed_body': 'Печать возобновлена: "$file"',
+    'state_cancelled_body': 'Печать отменена: "$file"',
+    'm117_custom_title': 'Уведомление пользователя',
+    "filament_sensor_triggered_title": "Сработал датчик филамента",
+    "filament_sensor_triggered_body": "Датчик $$sensor сработал на принтере $printer_name",
+}
+
 languages: Dict[str, Dict[str, str]] = {
+    'ru': _mobileraker_ru,
+    'ruru': _mobileraker_ru,
     'de': _mobileraker_de,
     'en': _mobileraker_en,
     'fr': _mobileraker_fr,
